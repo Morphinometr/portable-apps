@@ -1,73 +1,97 @@
 # portable-apps 0.1.0
 
-[История изменений](CHANGELOG.md)
+[Русская версия](README.ru.md) · [Changelog (Russian)](CHANGELOG.md)
 
-Менеджер портативных Linux-приложений для Omarchy. Каждая регистрация имеет собственный идентификатор и ярлык, поэтому несколько сборок могут сосуществовать. Файлы приложений остаются там, где их разместил пользователь.
+portable-apps manages portable Linux applications on Omarchy. It registers standalone executables and extracted application directories without moving them. Each registration has its own launcher, so you can keep and manage multiple versions of the same application. The interface is in Russian.
 
-## Разработка, проверка и установка
+## Install or update
 
-Канонический исходник — `~/Work/Tools/System/portable-apps/portable-apps`. В соседнем файле `test_portable_apps.py` находятся 35 автоматических тестов. Они используют временные каталоги, валидатор Desktop Entry и изолированные вызовы `gio`. Ответы меню Omarchy моделируются.
+You need Omarchy with its built-in menu commands, Python 3.11 or later, Bash, standard Linux utilities, `desktop-file-validate`, `gio`, and `notify-send`. No third-party Python packages are required.
 
-Нужны Python 3.11 или новее, Bash, стандартные утилиты Linux, штатные команды меню Omarchy, `desktop-file-validate`, `gio` и `notify-send`. Расчёт ширины использует метрики Qt через фоновый Quickshell без окна и сведения об активном мониторе из `hyprctl`. При недоступности Qt обычные меню используют оценку Pango. Подтверждение удаления требует проверенных метрик Qt и геометрии монитора. Пакеты Python из сторонних источников не требуются.
+Clone the repository or extract its source archive into a directory you intend to keep. From that directory, run:
 
-    cd "$HOME/Work/Tools/System/portable-apps"
-    python3 -B -m unittest -v test_portable_apps
-    ./install.sh
-    cmp -- portable-apps "$HOME/.local/bin/portable-apps"
+```bash
+./install.sh
+```
 
-Вносите изменения в канонический исходник. Для установки и обновления используйте `./install.sh`. Установщик запускает тесты, сверяет подготовленную копию с исходником, атомарно заменяет пользовательский исполняемый файл и проверяет установленную копию. Без аргументов установщик обновляет исполняемый файл в `~/.local/bin/` и перегенерирует иконку, если ярлык менеджера уже установлен.
+The installer runs the test suite, then updates `~/.local/bin/portable-apps` and verifies the installed copy. If the manager already has a launcher, the installer also refreshes its icon. Keep the checkout at the same path if you install the launcher: the Omarchy theme hook runs the icon generator from that directory.
 
-## Использование
+## Use the manager
 
-    "$HOME/.local/bin/portable-apps"
-    "$HOME/.local/bin/portable-apps" "/полный/путь/к/файлу-или-каталогу"
+```bash
+"$HOME/.local/bin/portable-apps"
+"$HOME/.local/bin/portable-apps" "/absolute/path/to/a/file-or-directory"
+```
 
-Без аргументов открывается список регистраций. Вызов с путём открывает контекстное меню для выбранного файла или каталога. После успешной операции менеджер закрывается при контекстном запуске и возвращается в общий список при запуске без аргументов. При ошибке можно исправить параметры или повторить действие. При регистрации проверьте название, версию, исполняемый файл, аргументы, иконку и категорию. Если оригинальный `.desktop` прямо указывает в `Exec` на найденный исполняемый файл, менеджер использует его метаданные и аргументы. Параметры команды-обёртки можно указать вручную.
+Running without arguments opens the list of registered applications. Passing a path opens the menu for that file or directory. After a successful operation, a path-based invocation exits, while the general manager returns to the list. If an operation fails, you can correct the settings or try again.
 
-Если ярлык удалён через меню Omarchy, откройте запись в менеджере и выберите «Восстановить ярлык». Для перемещения программы в корзину сначала утвердите объект удаления в редакторе, затем выберите соответствующее действие и проверьте абсолютный путь в заголовке подтверждения. Если полный путь не помещается на экране, подтверждение недоступно. Команда «Удалить регистрацию» убирает запись и ярлык.
+When registering an application, review its name, version, executable, arguments, icon, and categories. If the original `.desktop` file points directly to the executable in its `Exec` field, portable-apps reuses its metadata and arguments. You can enter launch options manually for applications that use a wrapper.
 
-### Ярлык менеджера в Omarchy
+If a launcher goes missing, open its registration and choose **Restore Launcher** («Восстановить ярлык»). **Remove Registration** («Удалить регистрацию») removes the entry and its launcher. To move the application itself to the trash, first approve the deletion target in the editor, then check the absolute path in the confirmation dialog. Confirmation requires the full path to fit on screen.
 
-После установки скрипта выполните из каталога проекта:
+### Categories
 
-    ./install.sh --launcher
+In the registration settings, open **Categories** («Категории»). The selection menu supports multiple categories and preselects current values, including additional categories from the original launcher. Apply an empty selection to omit the `Categories` field.
 
-В лаунчере появится пункт «Портативные приложения» с собственной SVG-иконкой контейнера и символом запуска. Он запускает общий менеджер без аргументов и окна терминала. Это отдельный пользовательский ярлык, который не создаёт запись в реестре менеджера. Чтобы удалить ярлык и его компоненты тематизации, выполните:
+For manual entry, separate Desktop Entry category codes with semicolons, for example `Development;Game;`. Use the `X-` prefix for custom categories. The manager removes duplicates and validates the resulting launcher with `desktop-file-validate`. [Desktop Menu Specification](https://specifications.freedesktop.org/menu/1.1/desktop-entry-extensions.html)
 
-    ./install.sh --remove-launcher
+### Application icons
 
-Установщик генерирует иконку из `manager-icon.svg.in` с помощью `generate_manager_icon.py`. Генератор берёт `accent`, `foreground` и `background` активной темы через `omarchy-theme-color`. Если палитра недоступна, используется встроенная. Отдельный хук `~/.config/omarchy/hooks/theme-set.d/portable-apps-icon` обновляет иконку только для установленного ярлыка. Хук вызывает генератор из канонического каталога проекта.
+Use an icon shipped with the application, select a local SVG or PNG, or download one over HTTP or HTTPS. Downloads have a 10-second deadline. The manager reports the result and offers a retry if the download fails. It validates icons before adding them to its library.
 
-SVG хранится по абсолютному пути с именем, зависящим от содержимого. При смене палитры меняется путь в ярлыке, и лаунчер загружает новое изображение. Кэш GTK и индекс `omarchy-breeze` обновлять для такого пути не требуется. Предыдущие сгенерированные SVG сохраняются до удаления ярлыка, чтобы клиенты, ещё использующие старый путь, могли дочитать иконку. `--remove-launcher` удаляет собственный хук и сгенерированные SVG. Иконки зарегистрированных приложений остаются в отдельной библиотеке.
+## Optional Omarchy launcher
 
-### Категории
+```bash
+./install.sh --launcher
+```
 
-Откройте «Категории» в параметрах регистрации. В режиме «Выбрать категории» можно отметить несколько пунктов. Текущие категории, включая дополнительные категории исходного ярлыка, отмечены заранее. Примените выбор кнопкой штатного меню Omarchy. Пустой выбор убирает поле `Categories` из ярлыка.
+Look for **Портативные приложения** in the Omarchy launcher. This entry opens the general manager without a terminal window and does not create an application registration.
 
-В режиме «Ввести вручную» используйте коды Desktop Entry через точку с запятой, например `Development;Game;`. Расширения обозначаются префиксом `X-`. Менеджер убирает повторения и проверяет ярлык через `desktop-file-validate`. [Спецификация категорий Desktop Entry](https://specifications.freedesktop.org/menu/1.1/desktop-entry-extensions.html)
+The manager's SVG icon uses the active Omarchy theme's accent, foreground, and background colors. A dedicated user hook refreshes it when the theme changes. The launcher points to a new SVG path when the palette changes, leaving the GTK icon cache and the `omarchy-breeze` index alone.
 
-## Интеграция с Thunar
+Remove the manager's launcher, generated SVGs, and theme hook with:
 
-После установки менеджера выполните из каталога проекта:
+```bash
+./install.sh --remove-launcher
+```
 
-    ./install.sh --thunar
+Registered applications and their icons are kept separately.
 
-Эта отдельная операция добавляет в пользовательский `Thunar/uca.xml` действие «Портативное приложение». При выборе одного локального файла или каталога действие передаёт его путь. На фоне папки Thunar передаёт путь открытой папки. Для общего списка используйте отдельный ярлык в лаунчере Omarchy. Менеджер запускается без окна терминала. При наличии пользовательского файла установщик создаёт рядом уникальную резервную копию `uca.xml.before-portable-apps.*.bak`. Существующие действия сохраняются. Повторный запуск с уже установленным действием не добавляет копию.
+## Optional Thunar integration
 
-Если Thunar был открыт во время внешнего изменения файла и пункт ещё не появился, перезапустите Thunar после завершения текущих файловых операций. [Документация пользовательских действий Thunar](https://docs.xfce.org/xfce/thunar/custom-actions)
+```bash
+./install.sh --thunar
+```
 
-## Архитектура
+This adds the **Портативное приложение** custom action to the user's `Thunar/uca.xml`. It opens portable-apps with the path to one selected local file or directory. When invoked from the folder background, Thunar supplies the open directory. Use the Omarchy launcher entry to open the general manager.
 
-- **Меню.** Python вызывает штатные команды Omarchy с массивами аргументов. Ширина рассчитывается по тексту, стилю Shell и доступному пространству на мониторе. Результаты операций отображаются через `notify-send`.
-- **Регистрация.** Метаданные извлекаются из имён и исходных ярлыков без запуска приложений. JSON-реестр записывается атомарно. Параллельные сеансы защищены файловой блокировкой.
-- **Ярлыки.** Менеджер экранирует `Exec`, сохраняет поддерживаемые полевые коды, проверяет каждый ярлык через `desktop-file-validate` и проверяет его принадлежность записи перед заменой. Ассоциации по умолчанию сохраняются.
-- **Иконки.** Поддерживаются иконки дистрибутива, локальные SVG и PNG, загрузка по HTTP(S), повторное использование сохранённых иконок и системная иконка. Перед сохранением файлы проверяются. Загрузка по URL ограничена 10 секундами. Уведомление о ходе заменяется результатом. При ошибке можно повторить ввод URL или вернуться к настройкам регистрации.
-- **Удаление.** Менеджер проверяет реальные пути, идентификатор объекта, пересечения с другими регистрациями и признаки пользовательских данных. Расположение и временные метки помогают отличать ресурсы сборки от проектов. После подтверждения программа перемещается через `gio trash`. При отказе сообщаются причина и путь.
+The installer backs up an existing `uca.xml`, preserves other actions, and avoids duplicate entries on repeated runs. If an open Thunar instance does not show the new action, restart Thunar after any ongoing file operations finish. [Thunar Custom Actions documentation](https://docs.xfce.org/xfce/thunar/custom-actions)
 
-| Путь | Назначение |
+## Architecture and local data
+
+- **Menus.** The manager calls Omarchy's native menu commands and reports results through `notify-send`. It uses headless Quickshell to measure text with Qt and `hyprctl` to determine available screen width. Regular menus can fall back to Pango estimates. Deletion confirmation requires verified Qt metrics and monitor geometry.
+- **Registry and launchers.** The JSON registry is written atomically under a file lock. Launchers retain supported Desktop Entry field codes and are validated before installation. The manager checks ownership before replacing a launcher. Default application associations are preserved.
+- **Deletion.** The manager checks resolved paths, the object's identity, overlaps with other registrations, and signs of user data before calling `gio trash`. Resource locations and timestamps help distinguish bundled assets from user projects.
+- **Theming.** `manager-icon.svg.in` is the SVG template and `generate_manager_icon.py` resolves the palette through `omarchy-theme-color`, with a built-in fallback palette. Previously generated SVGs remain available until the manager launcher is removed, so a client holding an older icon path can still load it.
+
+| Path | Purpose |
 | --- | --- |
-| `~/.config/portable-apps/registry.json` | Реестр регистраций |
-| `~/.config/portable-apps/registry.lock` | Файловая блокировка |
-| `~/.local/share/portable-apps/icons/` | Библиотека иконок |
-| `~/.local/share/applications/portable-*.desktop` | Пользовательские ярлыки |
-| `${XDG_DATA_HOME:-~/.local/share}/applications/portable-apps.desktop` | Отдельный ярлык общего менеджера |
+| `~/.config/portable-apps/registry.json` | Application registrations |
+| `~/.config/portable-apps/registry.lock` | Registry lock |
+| `~/.local/share/portable-apps/icons/` | Registered application icons |
+| `~/.local/share/applications/portable-<id>.desktop` | Per-registration launchers |
+| `$XDG_DATA_HOME/applications/portable-apps.desktop` | Optional manager launcher |
+| `$XDG_DATA_HOME/portable-apps/manager-icon/` | Generated manager icons |
+| `~/.config/omarchy/hooks/theme-set.d/portable-apps-icon` | Optional theme-change hook |
+
+The manager launcher and its generated icons default to `~/.local/share` when `XDG_DATA_HOME` is unset. Thunar integration defaults to `~/.config` when `XDG_CONFIG_HOME` is unset.
+
+## Development
+
+Run the tests from the checkout:
+
+```bash
+python3 -B -m unittest -v test_portable_apps
+```
+
+The tests use temporary directories, Desktop Entry validation, isolated `gio` calls, and simulated Omarchy menu responses. Edit the source in the checkout, then run `./install.sh` to update your installed copy.
