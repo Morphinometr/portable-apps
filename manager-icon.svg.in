@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" id="portable-apps-manager-icon">
+  <rect x="9" y="11" width="46" height="42" rx="8" fill="$background"/>
+  <path d="M9 24v-5a8 8 0 0 1 8-8h30a8 8 0 0 1 8 8v5Z" fill="$accent"/>
+  <rect x="9" y="11" width="46" height="42" rx="8" fill="none" stroke="$accent" stroke-width="4"/>
+  <path d="M27 31l13 7.5L27 46Z" fill="$foreground" stroke="$foreground" stroke-width="3" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,1108 @@
+#!/usr/bin/env python3
+"""Менеджер пользовательских ярлыков портативных приложений."""
+import base64
+import configparser
+import ctypes
+import fcntl
+from functools import lru_cache
+import hashlib
+import http.client
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import tomllib
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+import zlib
+
+
+__version__ = "0.1.0"
+
+
+HOME = Path.home().resolve()
+CONFIG = HOME / ".config/portable-apps"
+DATA = HOME / ".local/share"
+ICONS = DATA / "portable-apps/icons"
+APPLICATIONS = DATA / "applications"
+SYSTEM_ICON = "application-x-executable"
+LIMIT = 8 * 1024 * 1024
+ICON_TIMEOUT = 10
+
+
+class Cancel(Exception):
+    pass
+
+
+def notify(message):
+    subprocess.run(["notify-send", "--", "Портативные приложения", message], check=False)
+
+
+def menu(command, *args, input_minimum=600):
+    if command == "input" and "--width" not in args[1:]:
+        args = (*args, "--width", str(MenuLayout().width(args[0], (), minimum=input_minimum)))
+    result = subprocess.run(["omarchy-menu-" + command, *args], capture_output=True, text=True)
+    if result.returncode == 1 or (result.returncode == 0 and not result.stdout):
+        raise Cancel
+    if result.returncode:
+        raise ValueError("Не удалось открыть меню Omarchy.")
+    # Omarchy's QML writes each result with printf '%s\\n'.
+    value = result.stdout.rstrip("\r\n")
+    flags = args[3:] if command == "file" else ()
+    if command == "select" and "--" in args[1:]:
+        flags = args[args.index("--", 1) + 1:]
+    if "--multiple" in flags:
+        try:
+            selections = json.loads(value)
+        except json.JSONDecodeError:
+            raise ValueError("Меню Omarchy вернуло некорректный список.") from None
+        if not isinstance(selections, list) or any(not isinstance(item, str) for item in selections):
+            raise ValueError("Меню Omarchy вернуло некорректный список.")
+        return selections
+    if command != "input" and not value:
+        raise Cancel
+    return value
+
+
+def display(value):
+    return str(value).replace("\n", "␊").replace("\r", "␍").replace("\t", "⇥")
+
+
+def display_path(value):
+    path = Path(value)
+    if path.is_absolute() and path.is_relative_to(HOME):
+        relative = path.relative_to(HOME)
+        return display("~" if relative == Path(".") else "~/" + str(relative))
+    return display(value)
+
+
+def text_width(family, size, text, weight):
+    try:
+        return pango_width(family, size, text, weight)
+    except OSError:
+        return len(text) * size
+
+
+@lru_cache(maxsize=2048)
+def pango_width(family, size, text, weight):
+    pango = ctypes.CDLL("libpango-1.0.so.0")
+    cairo = ctypes.CDLL("libpangocairo-1.0.so.0")
+    gobject = ctypes.CDLL("libgobject-2.0.so.0")
+    pointer, integer, string = ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p
+
+    def bind(library, name, result, *args):
+        fn = getattr(library, name)
+        fn.restype, fn.argtypes = result, args
+        return fn
+
+    fontmap = bind(cairo, "pango_cairo_font_map_get_default", pointer)()
+    context = bind(pango, "pango_font_map_create_context", pointer, pointer)(fontmap)
+    layout = bind(pango, "pango_layout_new", pointer, pointer)(context)
+    font = bind(pango, "pango_font_description_new", pointer)()
+    release = bind(gobject, "g_object_unref", None, pointer)
+    try:
+        bind(pango, "pango_font_description_set_family", None, pointer, string)(font, family.encode())
+        bind(pango, "pango_font_description_set_absolute_size", None, pointer, ctypes.c_double)(font, size * 1024)
+        bind(pango, "pango_font_description_set_weight", None, pointer, integer)(font, weight)
+        bind(pango, "pango_layout_set_font_description", None, pointer, pointer)(layout, font)
+        bind(pango, "pango_layout_set_text", None, pointer, string, integer)(layout, text.encode(), -1)
+        width = integer()
+        bind(pango, "pango_layout_get_pixel_size", None, pointer, pointer, pointer)(layout, ctypes.byref(width), None)
+        return width.value
+    finally:
+        bind(pango, "pango_font_description_free", None, pointer)(font)
+        release(layout)
+        release(context)
+
+
+# Use the same shaping and font fallback as Omarchy, without opening a window.
+QT_METRICS = r"""
+import QtQuick
+import Quickshell
+import Quickshell.Io
+
+ShellRoot {
+    FileView {
+        id: input
+        path: Quickshell.env("PORTABLE_APPS_METRICS_INPUT")
+        blockLoading: true
+    }
+    TextMetrics { id: metrics }
+    Component.onCompleted: {
+        const data = JSON.parse(input.text())
+        metrics.font.family = data.family
+        const widths = data.labels.map(([size, text, weight]) => {
+            metrics.font.pixelSize = size
+            metrics.font.weight = weight
+            metrics.text = text
+            return Math.max(metrics.advanceWidth, metrics.boundingRect.right)
+        })
+        console.log("PORTABLE_APPS_WIDTHS=" + JSON.stringify(widths))
+        Qt.callLater(Qt.quit)
+    }
+}
+"""
+
+
+def qt_text_widths(family, labels):
+    with tempfile.TemporaryDirectory(prefix="portable-menu-") as directory:
+        root = Path(directory)
+        (root / "measure.qml").write_text(QT_METRICS, encoding="utf-8")
+        (root / "measurements.json").write_text(json.dumps({"family": family, "labels": labels}),
+                                                encoding="utf-8")
+        output = subprocess.check_output(
+            ["quickshell", "-n", "-p", str(root / "measure.qml")],
+            env={**os.environ, "QT_QPA_PLATFORM": "offscreen",
+                 "PORTABLE_APPS_METRICS_INPUT": str(root / "measurements.json")},
+            stderr=subprocess.STDOUT, text=True, timeout=3,
+        )
+    marker = "PORTABLE_APPS_WIDTHS="
+    widths = next((line.split(marker, 1)[1] for line in output.splitlines() if marker in line), "")
+    values = json.loads(widths)
+    if (not isinstance(values, list) or len(values) != len(labels)
+            or any(type(value) not in (int, float) or not math.isfinite(value) or value < 0 for value in values)):
+        raise ValueError("Некорректные размеры текста Qt.")
+    return values
+
+
+def horizontal_border(theme, token, default):
+    value = theme.get(token + "-width", theme.get("border-width", default))
+    parts = [max(0, float(n)) for n in re.findall(r"-?\d+(?:\.\d+)?", str(value))[:4]]
+    right = parts[1] if len(parts) >= 2 else (parts or [default])[0]
+    left = parts[3] if len(parts) == 4 else right
+    return sum(max(0, float(theme.get(f"{token}-width-{side}", width)))
+               for side, width in (("left", left), ("right", right)))
+
+
+class MenuLayout:
+    def __init__(self):
+        settings = {}
+        for path in (HOME / ".local/state/omarchy/current/theme/shell.toml",
+                     HOME / ".config/omarchy/shell.toml"):
+            try:
+                for section, values in tomllib.loads(path.read_text()).items():
+                    if isinstance(values, dict):
+                        settings.setdefault(section, {}).update(values)
+            except (OSError, ValueError):
+                continue
+        font, spacing = settings.get("font", {}), settings.get("spacing", {})
+        self.family = os.environ.get("OMARCHY_MENU_FONT") or "monospace"
+        base = max(1, int(font.get("base-size", 12)))
+        self.heading = int(font.get("heading", math.floor(base * 4 / 3 + 0.5)))
+        self.detail = int(font.get("body-small", math.floor(base * 11 / 12 + 0.5)))
+        self.scale = max(0.01, float(spacing.get("scale", 1)))
+        if spacing.get("scale-with-font", True):
+            self.scale *= base / 12
+        theme = settings.get("menu", {})
+        self.frame = (2 * spacing.get("panel-padding", self.space(18))
+                      + horizontal_border(theme, "border", self.space(2)))
+        self.row_padding = (self.frame + horizontal_border(theme, "selected-border", 0)
+                            + sum(self.space(value) for value in (18, 6, 14, 8)))
+        self.icon_extra = self.space(8) + self.space(36) + self.space(6) - self.space(18)
+        monitor = self.monitor_width()
+        self.available = monitor if monitor is not None else 1000
+        self.monitor_known = monitor is not None
+        self.metrics = {}
+        self.qt_available = True
+
+    def space(self, nominal):
+        return max(1, math.floor(nominal * self.scale + 0.5))
+
+    @staticmethod
+    def monitor_width():
+        def query(*args):
+            return json.loads(subprocess.check_output(["hyprctl", "-j", *args], timeout=2,
+                                                      stderr=subprocess.DEVNULL))
+        try:
+            monitor = next(m for m in query("monitors") if m["focused"])
+            dimension = "height" if monitor.get("transform", 0) % 2 else "width"
+            try:
+                option = query("getoption", "general:gaps_out")
+                parts = re.findall(r"-?\d+(?:\.\d+)?", option.get("css", ""))
+                gap = float(parts[0]) if parts else float(option["int"])
+                gap = max(0, math.floor(gap / 2 + 0.5))
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                gap = 5  # Style.qml default
+            return max(1, int(monitor[dimension] / monitor["scale"]) - 2 * gap)
+        except (OSError, ValueError, KeyError, TypeError, StopIteration, subprocess.SubprocessError):
+            return None
+
+    def measure(self, labels):
+        missing = list(dict.fromkeys(label for label in labels if label not in self.metrics))
+        if missing and self.qt_available:
+            try:
+                widths = qt_text_widths(self.family, missing)
+                self.metrics.update(zip(missing, widths))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                self.qt_available = False
+        for size, text, weight in missing:
+            key = size, text, weight
+            if key not in self.metrics:
+                self.metrics[key] = text_width(self.family, size, text, weight)
+
+    def row_labels(self, text):
+        fields = text.split("\t", 2)
+        if len(fields) == 1:
+            return [(self.heading, text, 500)]
+        labels = [(self.heading, fields[1], 500)]
+        if len(fields) == 3:
+            labels.append((self.detail, fields[2], 400))
+        return labels
+
+    def row_width(self, text):
+        labels = self.row_labels(text)
+        self.measure(labels)
+        icon = self.icon_extra if text.partition("\t")[1] and text.partition("\t")[0] else 0
+        return math.ceil(max(self.metrics[label] for label in labels) + self.row_padding + icon + 2)
+
+    def heading_width(self, prompt):
+        key = self.heading, prompt + "…", 400
+        self.measure([key])
+        return math.ceil(self.metrics[key] + self.frame + 2)
+
+    def width(self, prompt, options, *, minimum=0):
+        options = tuple(options)
+        self.measure([(self.heading, prompt + "…", 400),
+                      *(label for option in options for label in self.row_labels(option))])
+        pixels = max([minimum * self.scale, self.heading_width(prompt), *map(self.row_width, options)])
+        # The Shell applies Style.space() to --width before imposing the monitor limit.
+        return max(1, math.ceil(min(pixels, self.available) / self.scale))
+
+
+def choose(prompt, options, *, layout=None, selected=None):
+    layout = layout or MenuLayout()
+    options = list(options)
+    width = layout.width(prompt, options if selected is None else ["✓\t" + option for option in options])
+    flags = ["--width", str(width)]
+    if selected is not None:
+        flags.append("--multiple")
+        for option in selected:
+            flags.extend(["--selected", option])
+    return menu("select", prompt, *options, "--", *flags)
+
+
+def category_codes(value):
+    codes = list(dict.fromkeys(part.strip() for part in value.split(";") if part.strip()))
+    if any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", code) for code in codes):
+        raise ValueError("Укажите коды категорий Desktop Entry через точку с запятой.")
+    return codes
+
+
+def edit_categories(current):
+    mode = choose("Категории приложения", ["Выбрать категории", "Ввести вручную"])
+    if mode == "Ввести вручную":
+        codes = category_codes(menu("input", "Категории Desktop Entry через ;"))
+    else:
+        categories = {
+            "Аудио": "Audio", "Видео": "Video", "Звук и видео": "AudioVideo",
+            "Разработка": "Development", "Образование": "Education", "Игры": "Game",
+            "Графика": "Graphics", "Интернет": "Network", "Офис": "Office",
+            "Наука": "Science", "Настройки": "Settings", "Система": "System",
+            "Утилиты": "Utility",
+        }
+        existing = category_codes(current)
+        for code in existing:
+            if code not in categories.values():
+                categories[code] = code
+        selected = [label for label, code in categories.items() if code in existing]
+        result = choose("Выбор категорий", categories, selected=selected)
+        codes = [categories[label] for label in result]
+    return "".join(code + ";" for code in codes)
+
+
+def pick(prompt, items, label=display_path):
+    rows = {f"{i}. {label(item)}": item for i, item in enumerate(items, 1)}
+    if not rows:
+        raise ValueError("Подходящие варианты отсутствуют.")
+    return rows[choose(prompt, rows)]
+
+
+def confirm(prompt, action, path=None, *, layout=None):
+    layout = layout or MenuLayout()
+    if path is not None:
+        prompt = display(path)
+        layout.width(prompt, [action, "Отмена"])
+        if not layout.monitor_known or not layout.qt_available:
+            raise ValueError("Подтверждение недоступно: не удалось проверить видимость полного пути.")
+        if layout.heading_width(prompt) > layout.available:
+            raise ValueError("Подтверждение недоступно: полный путь не помещается в заголовок меню.")
+    if choose(prompt, [action, "Отмена"], layout=layout) != action:
+        raise Cancel
+
+
+def atomic(path, content, validate=None, exclusive=False):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".portable-", suffix=path.suffix, dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if validate:
+            validate(name)
+        if exclusive:
+            os.link(name, path)
+        else:
+            os.replace(name, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def escape(value):
+    escaped = value.translate(str.maketrans({"\\": r"\\", "\n": r"\n", "\r": r"\r", "\t": r"\t"}))
+    return r"\s" * (len(escaped) - len(escaped.lstrip(" "))) + escaped.lstrip(" ")
+
+
+def unescape(value):
+    chars = {"s": " ", "n": "\n", "r": "\r", "t": "\t", "\\": "\\"}
+    return re.sub(r"\\([snrt\\])", lambda m: chars[m[1]], value)
+
+
+def exec_token(value):
+    value = re.sub(r'(["`$\\])', r'\\\1', value).replace("%", "%%")
+    return '"' + value + '"'
+
+
+def args_check(args):
+    quoted = False
+    codes = []
+    i = 0
+    while i < len(args):
+        char = args[i]
+        if char == "\\" and quoted:
+            i += 1
+            if i == len(args) or args[i] not in '\\"`$':
+                raise ValueError("Неверное экранирование аргументов.")
+        elif char == '"':
+            quoted = not quoted
+        elif char == "%":
+            i += 1
+            if i == len(args) or args[i] not in "%fFuUick":
+                raise ValueError("Неизвестный полевой код Exec.")
+            code = args[i]
+            if code != "%":
+                if quoted or (i > 1 and not args[i - 2].isspace()) or (
+                    i + 1 < len(args) and not args[i + 1].isspace()
+                ):
+                    raise ValueError("Вводите полевые коды отдельными аргументами без кавычек.")
+                codes.append(code)
+        elif not quoted and char in "'\\><~|&;$*?#()`":
+            raise ValueError("Специальные символы в аргументах требуют двойных кавычек.")
+        i += 1
+    if quoted or sum(c in "fFuU" for c in codes) > 1:
+        raise ValueError("Проверьте кавычки и количество полевых кодов файлов.")
+
+
+def executable(path):
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def is_manager(path):
+    for candidate in (Path(__file__), HOME / ".local/bin/portable-apps"):
+        try:
+            if path.samefile(candidate):
+                return True
+        except FileNotFoundError:
+            continue
+    return False
+
+
+def scan(root):
+    for directory, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        for file in sorted(files):
+            yield Path(directory) / file
+
+
+def origin(path):
+    parser = configparser.ConfigParser(interpolation=None, delimiters=("=",))
+    parser.optionxform = str
+    try:
+        parser.read(path, encoding="utf-8")
+        data = {k: unescape(v) for k, v in parser["Desktop Entry"].items()}
+        match = re.fullmatch(r'\s*("(?:[^"\\]|\\.)*"|\S+)(?:\s+(.*))?', data["Exec"])
+        command = shlex.split(match[1])[0].replace("%%", "%")
+        if data.get("Type") == "Application":
+            return data, command, match[2] or ""
+    except (configparser.Error, KeyError, TypeError, ValueError, OSError):
+        pass
+    return {}, "", ""
+
+
+def discover(source, interactive=False):
+    directory = source.is_dir()
+    root = source if directory else source.parent
+    if directory and (root == HOME or not root.is_relative_to(HOME)):
+        raise ValueError("Выберите каталог приложения внутри домашнего каталога.")
+    files = list(scan(root)) if directory else list(root.iterdir())
+    executables = [p for p in files if executable(p)] if directory else [source]
+    if not executables or not executable(executables[0]):
+        raise ValueError("Исполняемый файл не найден.")
+    matches = []
+    for entry in files:
+        if entry.suffix != ".desktop" or not entry.is_file():
+            continue
+        data, cmd, args = origin(entry)
+        for program in executables:
+            if Path(cmd).name != program.name:
+                continue
+            if "/" in cmd and (entry.parent / cmd).resolve() != program.resolve():
+                continue
+            matches.append((entry, program, data, args))
+    matches.sort(key=lambda row: (len(row[0].parts), row[0] != root / (row[1].name + ".desktop")))
+    if matches:
+        entry, program, data, args = (
+            pick("Исходный ярлык", matches, lambda row: display_path(row[0]))
+            if interactive and len(matches) > 1 else matches[0]
+        )
+    else:
+        program = pick("Исполняемый файл", executables) if interactive and len(executables) > 1 else executables[0]
+        entry, data, args = root / "placeholder", {}, ""
+    if is_manager(program):
+        raise ValueError("Менеджер portable-apps нельзя зарегистрировать как приложение.")
+    version_pattern = r"(?<![^\W_])(?<!\.)v?(\d+(?:\.\d+)+(?:(?:[-_.])[a-z][a-z0-9]*)?)"
+    version = ""
+    for candidate in (data.get("Name", ""), source.name, program.name):
+        match = re.search(version_pattern, candidate, re.I)
+        if match:
+            version = re.sub(r"[-_.](?:linux|x86|amd64|aarch64|appimage|tar)(?:.*)$", "", match[1], flags=re.I)
+            version = re.sub(r"[-_]", " ", version)
+            break
+    name = data.get("Name") or re.split(version_pattern, program.name, maxsplit=1, flags=re.I)[0].rstrip("-_ ")
+    name = name or program.name
+    title = name if not version or version in name else name + " " + version
+    icon = data.get("Icon", "")
+    icons = [p for p in files if p.suffix.lower() in {".png", ".svg"} and p.is_file()]
+    names = {icon.lower(), program.stem.lower(), name.lower()}
+    local = entry.parent / icon
+    if icon and local.suffix.lower() in {".png", ".svg"} and local.is_file():
+        icon = str(local.resolve())
+    else:
+        icon = next((str(p.resolve()) for p in icons if p.stem.lower() in names), icon or SYSTEM_ICON)
+    metadata = {k: v for k, v in data.items() if k.split("[", 1)[0] in {
+        "GenericName", "Comment", "Keywords", "StartupWMClass", "StartupNotify",
+        "Terminal", "MimeType", "PrefersNonDefaultGPU"
+    } and re.fullmatch(r"[A-Za-z]+(?:\[[A-Za-z0-9_.@-]+\])?", k)}
+    working = entry.parent / data["Path"] if data.get("Path") else program.parent
+    return dict(id=uuid.uuid4().hex, title=title, version=version, exe=str(program.resolve()),
+                source=str(source), args=args, icon=icon, metadata=metadata,
+                cwd=str(working.resolve()), category=data.get("Categories", "Utility;"), target=None)
+
+
+def png_valid(data):
+    offset = 8
+    kinds = []
+    image = []
+    while offset + 12 <= len(data):
+        size, kind = struct.unpack_from(">I4s", data, offset)
+        end = offset + 12 + size
+        if end > len(data):
+            return False
+        payload = data[offset + 8:end - 4]
+        if zlib.crc32(kind + payload) != int.from_bytes(data[end - 4:end], "big"):
+            return False
+        if not kinds:
+            if kind != b"IHDR" or size != 13:
+                return False
+            width, height, depth, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", payload)
+            depths = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
+            if (not 0 < width <= 4096 or not 0 < height <= 4096
+                    or depth not in depths.get(color, ()) or compression or filtering or interlace > 1):
+                return False
+        elif kind == b"IHDR":
+            return False
+        if kind == b"IDAT":
+            image.append(payload)
+        if kind == b"IEND":
+            if not image or size or end != len(data):
+                return False
+            decoder = zlib.decompressobj()
+            try:
+                pixels = decoder.decompress(b"".join(image), 140 * 1024 * 1024)
+            except zlib.error:
+                return False
+            channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color]
+            passes = [(0, 0, 1, 1)] if not interlace else [
+                (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+                (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+            position = 0
+            for x, y, dx, dy in passes:
+                columns, rows = (width-x+dx-1)//dx, (height-y+dy-1)//dy
+                if columns <= 0 or rows <= 0:
+                    continue
+                stride = 1 + (columns * channels * depth + 7) // 8
+                stop = position + stride * rows
+                if stop > len(pixels) or any(v > 4 for v in pixels[position:stop:stride]):
+                    return False
+                position = stop
+            return decoder.eof and not decoder.unused_data and position == len(pixels)
+        kinds.append(kind)
+        offset = end
+    return False
+
+
+def icon_format(data):
+    if len(data) <= LIMIT and data.startswith(b"\x89PNG\r\n\x1a\n") and png_valid(data):
+        return ".png"
+    if len(data) <= LIMIT:
+        try:
+            svg = data.decode("utf-8-sig")
+            # Permit the conventional external SVG doctype without loading it.
+            svg = re.sub(r'<!DOCTYPE\s+svg\s+(?:PUBLIC\s+"[^"<>]*"\s+|SYSTEM\s+)"[^"<>]*"\s*>', '', svg)
+            if re.search(r"<!DOCTYPE|<!ENTITY|<\?xml-stylesheet", svg, re.I):
+                raise ValueError
+            root = ET.fromstring(svg)
+            ns = "{http://www.w3.org/2000/svg}"
+            if root.tag not in (ns + "svg", "svg"):
+                raise ValueError
+            for element in root.iter():
+                tag = element.tag.rsplit("}", 1)[-1].lower()
+                if tag in {"script", "foreignobject", "iframe", "object", "audio", "video", "set"} or tag.startswith("animate"):
+                    raise ValueError
+                css = [element.text or ""] if tag == "style" else []
+                for key, value in element.attrib.items():
+                    key = key.rsplit("}", 1)[-1].lower()
+                    if key.startswith("on") or key in {"base", "src"} or (key == "href" and not value.startswith("#")):
+                        raise ValueError
+                    css.append(value)
+                for value in css:
+                    if re.search(r"@import|/\*|\\|url\s*\(\s*(?!['\"]?#)", value, re.I):
+                        raise ValueError
+            return ".svg"
+        except (ValueError, ET.ParseError):
+            pass
+    raise ValueError("Иконка должна быть корректным PNG или автономным SVG без активного содержимого.")
+
+
+def read_icon(path):
+    with Path(path).open("rb") as stream:
+        return stream.read(LIMIT + 1)
+
+
+def icon_notification(message, replacement=None, *, loading=False):
+    command = ["notify-send", "--expire-time", str((ICON_TIMEOUT + 2) * 1000 if loading else 5000)]
+    if loading:
+        command.append("--print-id")
+    elif replacement is not None:
+        command.extend(["--replace-id", str(replacement)])
+    try:
+        result = subprocess.run([*command, "--", "Портативные приложения", message],
+                                capture_output=True, text=True, timeout=2)
+        if loading and result.returncode == 0:
+            identifier = int(result.stdout)
+            return identifier if identifier > 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def validate_icon_url(url):
+    try:
+        address = urllib.parse.urlsplit(url)
+        # Accessing port also checks its syntax and range.
+        address.port
+        if (address.scheme not in {"http", "https"} or not address.hostname
+                or any(char.isspace() or ord(char) < 32 for char in url)):
+            raise ValueError
+    except ValueError:
+        raise ValueError("Укажите корректный URL иконки с протоколом HTTP или HTTPS.") from None
+
+
+def icon_network_error(error):
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(reason, TimeoutError):
+        return "Истекло время ожидания загрузки иконки."
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return "Не удалось проверить сертификат сервера."
+    if isinstance(reason, ssl.SSLError):
+        return "Ошибка защищённого соединения с сервером."
+    if isinstance(reason, socket.gaierror):
+        return "Не удалось определить адрес сервера."
+    if isinstance(reason, ConnectionRefusedError):
+        return "Сервер отклонил соединение."
+    if isinstance(reason, (ConnectionError, http.client.HTTPException)):
+        return "Соединение прервалось или сервер вернул некорректный ответ."
+    return "Не удалось установить соединение с сервером или прочитать ответ."
+
+
+def download_icon(url):
+    def timed_out(_signal, _frame):
+        raise TimeoutError
+
+    previous = signal.signal(signal.SIGALRM, timed_out)
+    try:
+        # The socket timeout alone does not limit redirects or a slowly streaming body.
+        signal.setitimer(signal.ITIMER_REAL, ICON_TIMEOUT)
+        with urllib.request.urlopen(url, timeout=ICON_TIMEOUT) as response:
+            protocol = urllib.parse.urlsplit(response.geturl()).scheme
+            data = response.read(LIMIT + 1) if protocol in {"http", "https"} else b""
+    except urllib.error.HTTPError as error:
+        messages = {401: "Сервер требует авторизацию", 403: "Сервер запретил доступ",
+                    404: "Иконка не найдена на сервере", 429: "Сервер ограничил число запросов"}
+        status = error.code
+        error.close()
+        fallback = "Сервер вернул недопустимое перенаправление" if 300 <= status < 400 else "Сервер вернул ошибку"
+        raise ValueError(f"{messages.get(status, fallback)} (HTTP {status}).") from None
+    except (OSError, http.client.HTTPException) as error:
+        raise ValueError(icon_network_error(error)) from None
+    except ValueError:
+        raise ValueError("Некорректный адрес запроса или перенаправления.") from None
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+    if protocol not in {"http", "https"}:
+        raise ValueError("Сервер перенаправил запрос на неподдерживаемый протокол.")
+    if len(data) > LIMIT:
+        raise ValueError("Иконка превышает допустимый размер 8 МиБ.")
+    icon_format(data)
+    return data
+
+
+def download_icon_menu():
+    while True:
+        url = menu("input", "URL иконки", input_minimum=800)
+        notification = None
+        try:
+            validate_icon_url(url)
+            notification = icon_notification("Загрузка иконки…", loading=True)
+            data = download_icon(url)
+        except ValueError as error:
+            icon_notification(str(error), notification)
+            if choose("Ошибка загрузки иконки",
+                      ["Повторить ввод URL", "Вернуться к параметрам"]) != "Повторить ввод URL":
+                raise Cancel
+        else:
+            icon_notification("Иконка загружена.", notification)
+            return data
+
+
+def icon_menu(record):
+    options = ["Локальный SVG или PNG", "Из библиотеки", "Загрузить по URL", "Системная иконка"]
+    option = choose("Источник иконки", options)
+    if option == options[3]:
+        return SYSTEM_ICON
+    if option == options[2]:
+        return download_icon_menu()
+    source = Path(record["source"])
+    root = source if source.is_dir() else source.parent
+    roots = [ICONS] if option == options[1] else [root, HOME / "Downloads", HOME / "Pictures", ICONS]
+    roots = list(dict.fromkeys(p for p in roots if p.is_dir() and p.resolve().is_relative_to(HOME)
+                              and p.resolve() != HOME))
+    if not roots:
+        raise ValueError("Каталоги с иконками отсутствуют.")
+    root = pick("Каталог с иконками", roots)
+    paths = [p for p in scan(root) if p.is_file() and p.suffix.lower() in {".svg", ".png"}]
+    layout = MenuLayout()
+    width = layout.width("Выберите SVG или PNG", [str(p) for p in paths])
+    if (":" in str(root) or "\n" in str(root)
+            or any("\n" in str(p) or "\t" in str(p) or layout.row_width(str(p)) > layout.available
+                   for p in paths)):
+        path = pick("Выберите SVG или PNG", paths)
+    else:
+        path = menu("file", "Выберите SVG или PNG", str(root), "svg png", "--width", str(width))
+    data = read_icon(path)
+    icon_format(data)
+    return str(path) if Path(path).parent == ICONS else data
+
+
+def materialize_icon(icon):
+    if isinstance(icon, str):
+        path = Path(icon)
+        if not path.is_absolute():
+            return icon
+        if path.parent == ICONS:
+            return icon
+        try:
+            icon = read_icon(path)
+            icon_format(icon)
+        except (OSError, ValueError):
+            return SYSTEM_ICON
+    path = ICONS / (hashlib.sha256(icon).hexdigest() + icon_format(icon))
+    ICONS.mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.NamedTemporaryFile(dir=ICONS) as stream:
+            stream.write(icon)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.link(stream.name, path)
+    except FileExistsError:
+        if path.is_symlink() or read_icon(path) != icon:
+            raise ValueError("Файл библиотеки иконок уже занят.")
+    return str(path)
+
+
+def overlap(a, b):
+    return a.is_relative_to(b) or b.is_relative_to(a)
+
+
+def bundled_resource(item, root, executable_stat):
+    directories = item.relative_to(root).parts[:-1]
+    if directories and re.fullmatch(r"v?\d+(?:\.\d+)+", directories[0]):
+        directories = directories[1:]
+    # Only resource trees qualify. A newer or independently added asset remains protected.
+    resource_tree = (
+        directories[:1] in {("assets",), ("resources",), ("datafiles",), ("share",)}
+        or directories[:2] == ("scripts", "startup")
+    )
+    user_tree = {"user", "users", "projects", "config", "settings", "workspace", "documents"}
+    if not resource_tree or user_tree.intersection(part.lower() for part in directories):
+        return False
+    stat = item.stat()
+    return (stat.st_mtime_ns <= executable_stat.st_mtime_ns
+            and abs(stat.st_ctime_ns - executable_stat.st_ctime_ns) < 60 * 1_000_000_000)
+
+
+def deletion_check(record, registry, target, identity=None):
+    target = Path(target)
+    source = Path(record["source"])
+    exe = Path(record["exe"])
+    if not target.is_relative_to(HOME):
+        raise ValueError(f"Объект вне домашнего каталога — {display(target)}")
+    if target.resolve(strict=True) != target:
+        raise ValueError(f"Путь объекта проходит через символическую ссылку — {display(target)}")
+    if exe.resolve(strict=True) != exe or not executable(exe):
+        raise ValueError(f"Исполняемый файл изменился или недоступен — {display(exe)}")
+    parts = target.relative_to(HOME).parts
+    protected = {"desktop", "documents", "pictures", "music", "videos", "projects",
+                 "data", "userdata", "settings", "config", "saves", "workspace", "workspaces",
+                 "src", "bin", "games", "apps", "applications", "programs", "downloads", "opt"}
+    if (not parts or any(p.startswith(".") for p in parts)
+            or parts[0].lower() in (protected - {"downloads", "opt", "games", "apps", "applications", "programs"})
+            or (target.is_dir() and (len(parts) < 2 or target.name.lower() in protected))):
+        raise ValueError(f"Защищённый или общий путь — {display(target)}")
+    if target != exe and (target != source or not target.is_dir() or not exe.is_relative_to(target)):
+        raise ValueError(f"Путь не принадлежит выбранной сборке — {display(target)}")
+    stat = target.stat()
+    actual = [stat.st_dev, stat.st_ino]
+    if stat.st_uid != os.getuid() or (identity is not None and actual != identity):
+        raise ValueError(f"Изменился владелец или идентификатор объекта — {display(target)}")
+    for other in registry.values():
+        if other["id"] == record["id"]:
+            continue
+        paths = [other["exe"], other["source"]]
+        if other["target"]:
+            paths.append(other["target"][0])
+        for path in map(Path, paths):
+            if overlap(target, path) or overlap(target, path.resolve()):
+                raise ValueError(f"Пересечение с другой регистрацией — {display(path)}")
+    if target.is_dir():
+        if target.is_mount():
+            raise ValueError(f"Точка монтирования — {display(target)}")
+        def walk_error(error):
+            raise error
+
+        executable_stat = exe.stat()
+        for directory, dirs, files in os.walk(target, followlinks=False, onerror=walk_error):
+            for name in sorted(dirs + files):
+                item = Path(directory) / name
+                if item.is_symlink():
+                    continue
+                if item.is_mount():
+                    raise ValueError(f"Точка монтирования — {display(item)}")
+                if name.lower() in {".git", ".godot", ".config", "userdata", "user_data", "saves", "project.godot"}:
+                    raise ValueError(f"Признак пользовательских данных или настроек — {display(item)}")
+                if item.suffix.lower() in {".blend", ".blend1", ".godot", ".kdenlive"}:
+                    if (item.suffix.lower() != ".blend1" and item.is_file()
+                            and bundled_resource(item, target, executable_stat)):
+                        continue
+                    raise ValueError(f"Возможный пользовательский проект — {display(item)}")
+    return actual
+
+
+def trash(record, registry):
+    path, identity = record["target"]
+    deletion_check(record, registry, path, identity)
+    confirm("Удаление программы", "Переместить в корзину", path)
+    deletion_check(record, registry, path, identity)
+    result = subprocess.run(["gio", "trash", "--", path], capture_output=True, text=True)
+    if result.returncode:
+        raise ValueError("Не удалось переместить объект в корзину.")
+
+
+def launcher(record):
+    return APPLICATIONS / ("portable-" + record["id"] + ".desktop")
+
+
+def launch_command(path):
+    command = exec_token(path)
+    if any(char in path for char in '%=$`"\\\n\r\t'):
+        encoded = base64.urlsafe_b64encode(os.fsencode(path)).decode("ascii")
+        dispatcher = "import base64,os,sys; p=base64.urlsafe_b64decode(sys.argv[1]); os.execv(p,[p,*sys.argv[2:]])"
+        command = "/usr/bin/python3 -c " + exec_token(dispatcher) + " " + encoded
+    return command
+
+
+def desktop(record):
+    args_check(record["args"])
+    command = launch_command(record["exe"])
+    fields = dict(record["metadata"])
+    fields.update(Type="Application", Name=record["title"],
+                  Exec=command + (" " + record["args"] if record["args"] else ""),
+                  Icon=record["icon"], Path=record["cwd"])
+    categories = category_codes(record["category"])
+    if categories:
+        fields["Categories"] = "".join(code + ";" for code in categories)
+    fields.setdefault("Terminal", "false")
+    fields["X-Portable-Apps-ID"] = record["id"]
+    return "[Desktop Entry]\n" + "".join(f"{key}={escape(value)}\n" for key, value in fields.items())
+
+
+def ownership(record):
+    path = launcher(record)
+    if not os.path.lexists(path):
+        return False
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("Путь ярлыка занят другим файлом.")
+    if f"X-Portable-Apps-ID={record['id']}" not in path.read_text(encoding="utf-8").splitlines():
+        raise ValueError("Путь ярлыка занят чужим файлом.")
+    return True
+
+
+def validate(path):
+    result = subprocess.run(["desktop-file-validate", path], capture_output=True, text=True)
+    if result.returncode:
+        print(result.stdout, result.stderr, file=sys.stderr)
+        raise ValueError("Ярлык не прошёл проверку desktop-file-validate.")
+
+
+def write_launcher(record):
+    exists = ownership(record)
+    atomic(launcher(record), desktop(record), validate, exclusive=not exists)
+
+
+def read_registry():
+    path = CONFIG / "registry.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict) or data.get("format") != 1 or not isinstance(data.get("apps"), dict):
+        raise ValueError("Неподдерживаемый формат реестра.")
+    for key, entry in data["apps"].items():
+        fields = ("id", "title", "version", "exe", "source", "args", "icon", "cwd", "category")
+        if (not re.fullmatch(r"[a-f0-9]{32}", key) or not isinstance(entry, dict)
+                or entry.get("id") != key or any(not isinstance(entry.get(k), str) for k in fields)
+                or not all(Path(entry[k]).is_absolute() for k in ("exe", "source", "cwd"))
+                or not isinstance(entry.get("metadata"), dict) or "target" not in entry):
+            raise ValueError("В реестре обнаружена некорректная запись.")
+        target = entry["target"]
+        if target is not None and (not isinstance(target, list) or len(target) != 2
+                or not isinstance(target[0], str) or not Path(target[0]).is_absolute()
+                or not isinstance(target[1], list) or len(target[1]) != 2
+                or any(type(item) is not int for item in target[1])):
+            raise ValueError("Некорректный объект удаления в реестре.")
+    return data["apps"]
+
+
+def save(registry):
+    atomic(CONFIG / "registry.json", json.dumps(dict(format=1, apps=registry), ensure_ascii=False, indent=2) + "\n")
+
+
+def edit(record, registry):
+    record = record.copy()
+    while True:
+        icon = record["icon"] if isinstance(record["icon"], str) else "выбрана новая иконка"
+        target = display_path(record["target"][0]) if record["target"] else "не назначен"
+        rows = {
+            "Название": record["title"], "Версия": record["version"],
+            "Исполняемый файл": display_path(record["exe"]), "Аргументы запуска": record["args"],
+            "Иконка": display_path(icon), "Категории": record["category"], "Объект удаления": target
+        }
+        labels = {f"{key} — {display(value) or 'пусто'}": key for key, value in rows.items()}
+        choice = choose("Параметры регистрации", [*labels, "Сохранить", "Отмена"])
+        if choice == "Отмена":
+            raise Cancel
+        if choice == "Сохранить":
+            if not executable(Path(record["exe"])):
+                notify("Исполняемый файл отсутствует или недоступен.")
+                continue
+            candidate = record.copy()
+            try:
+                if is_manager(Path(candidate["exe"])):
+                    raise ValueError("Менеджер portable-apps нельзя зарегистрировать как приложение.")
+                candidate["icon"] = materialize_icon(candidate["icon"])
+                had_launcher = ownership(candidate)
+                write_launcher(candidate)
+            except (OSError, ValueError) as error:
+                notify(str(error))
+                continue
+            old = registry.get(candidate["id"])
+            updated = {**registry, candidate["id"]: candidate}
+            try:
+                save(updated)
+            except (OSError, ValueError) as error:
+                notify(str(error))
+                try:
+                    if old and had_launcher:
+                        write_launcher(old)
+                    elif ownership(candidate):
+                        launcher(candidate).unlink()
+                except (OSError, ValueError) as rollback_error:
+                    notify(str(rollback_error))
+                continue
+            registry.update(updated)
+            notify("Регистрация сохранена.")
+            return
+        key = labels[choice]
+        try:
+            if key == "Название":
+                record["title"] = menu("input", "Отображаемое название") or record["title"]
+            elif key == "Версия":
+                if choose("Версия", ["Ввести версию", "Очистить версию"]) == "Очистить версию":
+                    record["version"] = ""
+                else:
+                    record["version"] = menu("input", "Номер и канал версии")
+            elif key == "Исполняемый файл":
+                source = Path(record["source"])
+                options = ["Ввести путь"] + (["Выбрать из каталога"] if source.is_dir() else [])
+                if choose("Исполняемый файл", options) == "Ввести путь":
+                    path = Path(menu("input", "Путь к исполняемому файлу", input_minimum=800)).expanduser()
+                else:
+                    path = pick("Выберите исполняемый файл", [p for p in scan(source) if executable(p)])
+                if not path.is_absolute() or not executable(path):
+                    raise ValueError("Укажите существующий исполняемый файл по полному пути.")
+                record.update(exe=str(path.resolve()), cwd=str(path.resolve().parent), target=None)
+            elif key == "Аргументы запуска":
+                if choose("Аргументы запуска", ["Ввести аргументы", "Очистить аргументы"]) == "Очистить аргументы":
+                    record["args"] = ""
+                else:
+                    args = menu("input", "Аргументы запуска", input_minimum=800)
+                    args_check(args)
+                    record["args"] = args
+            elif key == "Иконка":
+                record["icon"] = icon_menu(record)
+            elif key == "Категории":
+                record["category"] = edit_categories(record["category"])
+            else:
+                paths = list(dict.fromkeys([record["exe"]] + ([record["source"]] if Path(record["source"]).is_dir() else [])))
+                target = pick("Выберите объект удаления", [None, *paths], lambda p: display_path(p) if p else "Без удаления программы")
+                if target is None:
+                    record["target"] = None
+                else:
+                    identity = deletion_check(record, registry, target)
+                    confirm("Объект удаления", "Утвердить", target)
+                    record["target"] = [target, identity]
+        except Cancel:
+            continue
+        except (OSError, ValueError) as error:
+            notify(str(error))
+
+
+def label(record):
+    status = []
+    if not executable(Path(record["exe"])):
+        status.append("файл запуска отсутствует")
+    if not launcher(record).is_file():
+        status.append("ярлык отсутствует")
+    version = record["version"]
+    title = record["title"]
+    if version and version not in title:
+        title += " · " + version
+    return display(title + (" · " + ", ".join(status) if status else "") + " · ") + display_path(record["exe"])
+
+
+def selected_path(prompt):
+    path = Path(menu("input", prompt, input_minimum=800)).expanduser()
+    if not path.is_absolute():
+        raise ValueError("Укажите полный путь.")
+    return path.resolve(strict=True)
+
+
+def manage(record, registry):
+    options = ["Редактировать регистрацию", "Зарегистрировать новую версию", "Восстановить ярлык",
+               "Удалить регистрацию", "Удалить программу и регистрацию", "Назад"]
+    while True:
+        action = choose("Управление версией", options)
+        if action == "Назад":
+            return False
+        try:
+            if action == options[0]:
+                edit(record, registry)
+            elif action == options[1]:
+                edit(discover(selected_path("Путь к новой версии"), True), registry)
+            elif action == options[2]:
+                if not executable(Path(record["exe"])):
+                    raise ValueError("Исполняемый файл отсутствует или недоступен.")
+                write_launcher(record)
+                notify("Ярлык восстановлен.")
+            elif action in options[3:5]:
+                owned = ownership(record)
+                if action == options[4]:
+                    if not record["target"]:
+                        raise ValueError("Сначала утвердите объект удаления в параметрах регистрации.")
+                    trash(record, registry)
+                else:
+                    confirm("Удаление регистрации", "Удалить регистрацию")
+                if owned and ownership(record):
+                    launcher(record).unlink()
+                updated = registry.copy()
+                del updated[record["id"]]
+                save(updated)
+                del registry[record["id"]]
+                notify("Программа перемещена в корзину, регистрация удалена." if action == options[4]
+                       else "Регистрация удалена.")
+        except (OSError, ValueError) as error:
+            notify(str(error))
+        else:
+            return True
+
+
+def main(source=None):
+    CONFIG.mkdir(parents=True, exist_ok=True)
+    with (CONFIG / "registry.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError("Менеджер уже открыт.") from None
+        registry = read_registry()
+        source = Path(source).resolve() if source is not None else None
+        new = "Зарегистрировать приложение"
+        while True:
+            entries = [r for r in registry.values() if source is None or str(source) in (r["source"], r["exe"])]
+            rows = {f"{i}. {label(r)}": r for i, r in enumerate(entries, 1)}
+            action = choose("Портативные приложения", [new, *rows, "Выход"])
+            if action == "Выход":
+                return
+            try:
+                if action == new:
+                    path = source.resolve(strict=True) if source is not None else selected_path("Путь к приложению")
+                    edit(discover(path, True), registry)
+                    completed = True
+                else:
+                    completed = manage(rows[action], registry)
+            except Cancel:
+                continue
+            except (OSError, ValueError) as error:
+                notify(str(error))
+                continue
+            if completed and source is not None:
+                return
+
+
+if __name__ == "__main__":
+    try:
+        if len(sys.argv) > 2:
+            raise ValueError("Укажите один путь к файлу или каталогу приложения.")
+        main(*sys.argv[1:])
+    except Cancel:
+        pass
+    except (OSError, ValueError) as error:
+        notify(str(error))
+        sys.exit(1)
