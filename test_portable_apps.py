@@ -56,6 +56,22 @@ class PortableAppsTest(unittest.TestCase):
     def check(self, target, identity=None):
         return APP["deletion_check"](self.record, self.registry, target, identity)
 
+    def test_register_executable_and_directory_outside_home(self):
+        foreign = self.home / "shared" / "Tool-1.2"
+        foreign.mkdir(parents=True)
+        program = self.make_exe(foreign / "tool")
+        personal = self.home / "personal"
+        with patch.dict(APP, HOME=personal, APPLICATIONS=personal / ".local/share/applications"):
+            for source in (foreign, program):
+                record = APP["discover"](source)
+                self.assertEqual(record["exe"], str(program))
+                APP["write_launcher"](record)
+                self.assertEqual(APP["launcher"](record).parent, APP["APPLICATIONS"])
+            program.chmod(0o600)
+            for source in (foreign, program):
+                with self.assertRaisesRegex(ValueError, "Исполняемый файл не найден"):
+                    APP["discover"](source)
+
     def test_omarchy_menu_stdout(self):
         cases = [
             ("select", ("Пункт", "  Метка\tПодпись  "), "  Метка\tПодпись  \n", "  Метка\tПодпись  "),

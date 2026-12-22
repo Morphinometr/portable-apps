@@ -2,7 +2,7 @@
 
 [Русская версия](README.ru.md) · [Changelog (Russian)](CHANGELOG.md)
 
-portable-apps manages portable Linux applications on Omarchy. It registers standalone executables and extracted application directories without moving them. Each registration has its own launcher, so you can keep and manage multiple versions of the same application. The interface is in Russian.
+portable-apps manages portable Linux applications on Omarchy. It registers standalone executables and extracted application directories without moving them. Each registration has its own launcher, so you can keep and manage multiple versions of the same application. The interface is in Russian. Applications can be registered from any accessible absolute path. Launchers stay in your user applications directory. Moving an application outside your home directory does not extend the manager’s trash permissions.
 
 ## Install or update
 
